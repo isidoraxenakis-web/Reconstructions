@@ -1,0 +1,1085 @@
+suppressPackageStartupMessages({
+  library(terra)
+  library(tidyverse)
+  library(sf)
+  library(GWmodel)
+  library(sp)
+})
+
+# ------------------------------------------------------------
+# 1. USER SETTINGS
+# ------------------------------------------------------------
+
+temp_file <- "C:/Users/User/Desktop/PhD_Project/Data/GWR/GWR_Temperature/Monthly_Tmean_2001_2020.nc"
+
+dem_file <- "C:/Users/User/Desktop/PhD_Project/Data/Elevation/Elevation1.nc"
+
+metadata_file <- "C:/Users/User/Desktop/PhD_Project/Data/Reconstructions/Pollen/SMPDv3/SMPDSv3_metadata.csv"
+
+output_dir <- "C:/Users/User/Desktop/PhD_Project/Data/GWR/"
+
+# Choose the exact period represented by the extracted climatology.
+# The original notebook said 2001-2020 in its header but used 2001-2010.
+baseline_start <- 2001
+baseline_end   <- 2020
+
+# Set to "K" if NetCDF temperatures are Kelvin; set to "C" if Celsius.
+input_temp_units <- "K"
+
+# Europe extent, with a buffer for edge effects.
+europe_extent <- terra::ext(-30, 72, 24, 80)
+
+# Projected CRS in metres for distance calculations in GWR.
+analysis_crs <- 3035
+
+# Bandwidth calibration sample
+bw_sample_n <- 5000
+
+# Reproducibility
+set.seed(123)
+
+# Select a separate bandwidth for each month.
+# This is more internally consistent than selecting one annual
+# bandwidth and applying it to all twelve monthly models.
+select_monthly_bandwidth <- TRUE
+
+# GWR settings. Keep these identical in bandwidth selection and fitting.
+gwr_kernel <- "gaussian"
+gwr_adaptive <- TRUE
+bw_approach <- "AICc"
+
+
+# ============================================================
+# STEP 2: READ AND PREPARE SMPDSv3 SITE METADATA
+# ============================================================
+
+# Read metadata
+site_metadata <- readr::read_csv(
+  metadata_file,
+  show_col_types = FALSE
+)
+
+# Check required columns
+required_columns <- c(
+  "ID_SAMPLE", "latitude", "longitude",
+  "elevation"
+)
+
+missing_columns <- setdiff(
+  required_columns,
+  names(site_metadata)
+)
+
+if (length(missing_columns) > 0) {
+  stop(
+    "Missing required metadata columns: ",
+    paste(missing_columns, collapse = ", ")
+  )
+}
+
+# Identify basin-size column
+basin_col <- grep(
+  "basin.*size",
+  names(site_metadata),
+  ignore.case = TRUE,
+  value = TRUE
+)[1]
+
+if (is.na(basin_col)) {
+  stop("No basin-size column was found in the metadata.")
+}
+
+# Retain original basin-size information
+site_metadata <- site_metadata |>
+  mutate(
+    basin_size_raw = as.character(.data[[basin_col]])
+  )
+
+# Convert basin size to numeric (including decimal commas)
+site_metadata <- site_metadata |>
+  mutate(
+    basin_size_km2 = readr::parse_number(
+      stringr::str_replace(
+        trimws(basin_size_raw),
+        ",",
+        "."
+      )
+    )
+  )
+
+# Retain optional metadata columns if available
+if (!"site_type" %in% names(site_metadata)) {
+  site_metadata$site_type <- NA_character_
+}
+
+if (!"entity_type" %in% names(site_metadata)) {
+  site_metadata$entity_type <- NA_character_
+}
+
+# Standardise text and classify basin sizes
+site_metadata <- site_metadata |>
+  mutate(
+    basin_label = tolower(trimws(basin_size_raw)),
+
+    basin_size_class = case_when(
+
+      # Missing-data categories
+      basin_label == "not applicable" ~ "Not applicable",
+
+      basin_label %in% c(
+        "not known", "not given", "not recorded",
+        "not gven", "unknown", ""
+      ) | is.na(basin_label) ~ "Unknown",
+
+      # Existing SMPDSv3 category labels
+      grepl("^very small", basin_label) ~ "Very small",
+      grepl("^small", basin_label) ~ "Small",
+      grepl("^medium", basin_label) ~ "Medium",
+      grepl("^very large", basin_label) ~ "Very large",
+      grepl("^large", basin_label) ~ "Large",
+
+      # Numeric basin-size categories
+      !is.na(basin_size_km2) &
+        basin_size_km2 > 0 &
+        basin_size_km2 < 0.01 ~ "Very small",
+
+      !is.na(basin_size_km2) &
+        basin_size_km2 >= 0.01 &
+        basin_size_km2 <= 1 ~ "Small",
+
+      !is.na(basin_size_km2) &
+        basin_size_km2 > 1 &
+        basin_size_km2 <= 50 ~ "Medium",
+
+      !is.na(basin_size_km2) &
+        basin_size_km2 > 50 &
+        basin_size_km2 <= 500 ~ "Large",
+
+      !is.na(basin_size_km2) &
+        basin_size_km2 > 500 ~ "Very large",
+
+      TRUE ~ "Unknown"
+    ),
+
+    basin_size_class = factor(
+      basin_size_class,
+      levels = c(
+        "Very small",
+        "Small",
+        "Medium",
+        "Large",
+        "Very large",
+        "Unknown",
+        "Not applicable"
+      ),
+      ordered = TRUE
+    )
+  )
+
+# Retain sites with valid coordinates and elevation
+site_metadata <- site_metadata |>
+  filter(
+    !is.na(ID_SAMPLE),
+    !is.na(latitude),
+    !is.na(longitude),
+    !is.na(elevation),
+    between(latitude, -90, 90),
+    between(longitude, -180, 180)
+  ) |>
+  distinct(ID_SAMPLE, .keep_all = TRUE)
+
+# Print metadata summary
+cat("\nSTEP 2 COMPLETED\n")
+cat("Retained pollen samples:", nrow(site_metadata), "\n")
+cat(
+  "Samples with numeric basin size:",
+  sum(!is.na(site_metadata$basin_size_km2)),
+  "\n"
+)
+
+cat("\nBasin-size categories:\n")
+
+basin_summary_step2 <- site_metadata |>
+  count(basin_size_class, .drop = FALSE) |>
+  mutate(
+    percentage = round(n / sum(n) * 100, 2)
+  )
+
+print(basin_summary_step2)
+
+# Save basin-size classification summary
+readr::write_csv(
+  basin_summary_step2,
+  file.path(output_dir, "basin_size_summary_after_filtering.csv")
+)
+
+
+
+# ============================================================
+# STEP 3–5: LOAD, PREPARE AND ALIGN TEMPERATURE AND DEM
+# ============================================================
+
+library(terra)
+library(tidyverse)
+
+# ------------------------------------------------------------
+# 1. LOAD MONTHLY TEMPERATURE DATA
+# ------------------------------------------------------------
+
+temp <- terra::rast(temp_file)
+
+expected_nlayers <- (baseline_end - baseline_start + 1) * 12
+
+if (terra::nlyr(temp) != expected_nlayers) {
+  stop("Unexpected number of monthly temperature layers.")
+}
+
+dates <- seq(
+  as.Date(sprintf("%d-01-01", baseline_start)),
+  as.Date(sprintf("%d-12-01", baseline_end)),
+  by = "month"
+)
+
+time(temp) <- dates
+
+# Convert Kelvin to Celsius
+if (toupper(input_temp_units) == "K") {
+  temp <- temp - 273.15
+} else if (toupper(input_temp_units) != "C") {
+  stop("Temperature units must be K or C.")
+}
+
+# ------------------------------------------------------------
+# 2. CORRECT LONGITUDE CONVENTION
+# ------------------------------------------------------------
+
+# Convert longitude from 0–360 to -180–180
+temp <- terra::rotate(temp)
+
+# Crop temperature data to Europe
+temp_europe <- terra::crop(
+  temp,
+  europe_extent
+)
+
+# ------------------------------------------------------------
+# 3. CALCULATE MONTHLY CLIMATOLOGY
+# ------------------------------------------------------------
+
+month_index <- as.integer(format(dates, "%m"))
+
+monthly_clim <- terra::tapp(
+  temp_europe,
+  index = month_index,
+  fun = mean,
+  na.rm = TRUE
+)
+
+names(monthly_clim) <- paste0(
+  "month_", sprintf("%02d", 1:12)
+)
+
+# ------------------------------------------------------------
+# 4. LOAD AND CROP DEM
+# ------------------------------------------------------------
+
+dem <- terra::rast(dem_file)
+
+dem_europe <- terra::crop(
+  dem,
+  europe_extent
+)
+
+# ------------------------------------------------------------
+# 5. RESAMPLE DEM TO MATCH TEMPERATURE GRID
+# ------------------------------------------------------------
+
+dem_grid <- terra::project(
+  dem_europe,
+  monthly_clim[[1]],
+  method = "bilinear"
+)
+
+names(dem_grid) <- "elev"
+
+# ------------------------------------------------------------
+# 6. CHECK SPATIAL ALIGNMENT
+# ------------------------------------------------------------
+
+cat("\n--- SPATIAL ALIGNMENT CHECK ---\n")
+
+cat("\nTemperature resolution:\n")
+print(terra::res(monthly_clim))
+
+cat("\nDEM resolution:\n")
+print(terra::res(dem_grid))
+
+cat("\nTemperature dimensions:\n")
+print(dim(monthly_clim[[1]]))
+
+cat("\nDEM dimensions:\n")
+print(dim(dem_grid))
+
+cat("\nSame CRS:\n")
+print(terra::same.crs(monthly_clim, dem_grid))
+
+cat("\nSame grid geometry:\n")
+print(
+  terra::compareGeom(
+    monthly_clim[[1]],
+    dem_grid,
+    stopOnError = FALSE
+  )
+)
+
+# ------------------------------------------------------------
+# 7. COMBINE TEMPERATURE AND ELEVATION
+# ------------------------------------------------------------
+
+climate_elevation <- c(
+  monthly_clim,
+  dem_grid
+)
+
+# Remove cells with missing temperature or elevation
+climate_grid <- terra::as.data.frame(
+  climate_elevation,
+  xy = TRUE,
+  na.rm = TRUE
+) |>
+  filter(
+    is.finite(elev),
+    if_all(starts_with("month_"), is.finite)
+  )
+
+if (nrow(climate_grid) < 100) {
+  stop("Too few valid climate-grid cells for GWR.")
+}
+
+# ------------------------------------------------------------
+# 8. FINAL CHECK
+# ------------------------------------------------------------
+
+cat("\n--- FINAL RESULTS ---\n")
+
+cat("Temperature layers:", terra::nlyr(monthly_clim), "\n")
+cat("DEM layers:", terra::nlyr(dem_grid), "\n")
+cat("Temperature resolution:", terra::res(monthly_clim), "\n")
+cat("DEM resolution:", terra::res(dem_grid), "\n")
+cat("Valid climate-grid cells:", nrow(climate_grid), "\n")
+
+cat("\nSPATIAL ALIGNMENT COMPLETED SUCCESSFULLY\n")
+
+
+
+
+# ------------------------------------------------------------
+# 6. CREATE PROJECTED SPATIAL DATA
+# ------------------------------------------------------------
+
+climate_sf <- sf::st_as_sf(
+  climate_grid,
+  coords = c("x", "y"),
+  crs = terra::crs(monthly_clim)
+) |>
+  sf::st_transform(analysis_crs)
+
+pollen_sf <- sf::st_as_sf(
+  site_metadata,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+) |>
+  sf::st_transform(analysis_crs)
+
+# The target elevation is the elevation recorded for each pollen site.
+# Keep elevation in its original units (normally metres).
+
+
+
+prediction_sites <- pollen_sf |>
+  rename(id_sample = ID_SAMPLE) |>
+  mutate(elev = elevation) |>
+  select(
+    id_sample,
+    latitude,
+    longitude,
+    elevation,
+    elev,
+    site_type,
+    entity_type,
+    basin_size_raw,
+    basin_size_km2,
+    basin_size_class,
+    geometry
+  )
+  
+# Standardise elevation using climate-grid training data only.
+
+elev_mean <- mean(climate_sf$elev, na.rm = TRUE)
+elev_sd <- sd(climate_sf$elev, na.rm = TRUE)
+
+if (!is.finite(elev_sd) || elev_sd == 0) {
+  stop("Climate-grid elevation has zero or invalid standard deviation.")
+}
+
+climate_sf <- climate_sf |>
+  mutate(elev_z = (elev - elev_mean) / elev_sd)
+
+prediction_sites <- prediction_sites |>
+  mutate(elev_z = (elev - elev_mean) / elev_sd)
+
+# Check that elevation variables exist
+stopifnot("elev" %in% names(prediction_sites))
+stopifnot("elev_z" %in% names(prediction_sites))
+
+cat("Step 6 completed successfully.\n")
+cat("Climate grid points:", nrow(climate_sf), "\n")
+cat("Pollen prediction sites:", nrow(prediction_sites), "\n")
+
+
+# ------------------------------------------------------------
+# 7. PREPARE GWR INPUTS FOR BASIN-CATEGORY-SPECIFIC BANDWIDTHS
+# ------------------------------------------------------------
+
+month_columns <- paste0("month_", sprintf("%02d", 1:12))
+
+# Categories with too few sites cannot support a reliable category-specific
+# calibration. They will use the pooled/global bandwidth as a fallback.
+min_sites_per_category <- 5
+min_bw_calibration_n <- 100
+
+# Use the ordered basin categories already created in Step 2.
+basin_categories <- levels(droplevels(prediction_sites$basin_size_class))
+if (is.null(basin_categories) || length(basin_categories) == 0) {
+  basin_categories <- unique(as.character(prediction_sites$basin_size_class))
+}
+
+# Helper: choose climate-grid cells geographically closest to sites in a
+# particular basin category. These cells are used ONLY to tune the bandwidth.
+# The final GWR model is still trained on the complete monthly climate grid.
+get_category_calibration_rows <- function(training_sf, category_sites_sf,
+                                          sample_n, min_n = 100) {
+
+  if (nrow(category_sites_sf) == 0) {
+    return(integer(0))
+  }
+
+  # For every climate cell, find its nearest pollen site in this category.
+  nearest_site <- sf::st_nearest_feature(training_sf, category_sites_sf)
+
+  # Distance from each climate cell to its nearest category site (metres,
+  # because analysis_crs is projected).
+  nearest_distance <- as.numeric(
+    sf::st_distance(
+      training_sf,
+      category_sites_sf[nearest_site, ],
+      by_element = TRUE
+    )
+  )
+
+  ord <- order(nearest_distance)
+  n_use <- min(sample_n, length(ord))
+  idx <- ord[seq_len(n_use)]
+
+  if (length(idx) < min_n) {
+    return(integer(0))
+  }
+
+  idx
+}
+
+cat("Basin categories available for GWR:\n")
+print(table(prediction_sites$basin_size_class, useNA = "ifany"))
+
+
+
+# ------------------------------------------------------------
+# 8. FIT MONTHLY, BASIN-CATEGORY-SPECIFIC GWR MODELS
+# ------------------------------------------------------------
+#
+# Method:
+# 1. For each month, fit the model using all valid climate-grid cells.
+# 2. For each basin category, select a calibration subset of climate
+#    cells geographically closest to pollen sites in that category.
+# 3. Test adaptive bandwidths starting at 19 nearest neighbours
+#    and progressively decreasing to smaller neighbourhoods.
+# 4. Select the bandwidth with the lowest AICc.
+# 5. Refit GWR using the FULL climate grid and that category's bandwidth.
+# 6. Predict only the pollen sites belonging to that basin category.
+#
+# Important interpretation:
+# Basin size defines groups of prediction sites and therefore
+# category-specific bandwidth calibration.
+# Basin size itself is NOT a predictor in the temperature equation.
+#
+# Categories with too few sites or insufficient calibration cells
+# use a pooled bandwidth selected from a random sample of the
+# full climate grid.
+#
+# Bandwidth search:
+# Adaptive bandwidths are tested from 19 neighbours downwards.
+# The bandwidth with the lowest AICc is retained.
+# ------------------------------------------------------------
+
+
+gwr_monthly_list <- list()
+bandwidth_table <- list()
+
+
+# ------------------------------------------------------------
+# BANDWIDTH SEARCH SETTINGS
+# ------------------------------------------------------------
+
+# Maximum adaptive bandwidth to test.
+max_bw_neighbours <- 7
+
+# Minimum adaptive bandwidth to test.
+# Adjust this value if smaller neighbourhoods are required.
+min_bw_neighbours <- 2
+
+# Candidate bandwidths.
+bw_candidates <- seq(
+  from = max_bw_neighbours,
+  to = min_bw_neighbours,
+  by = -1
+)
+
+
+# ------------------------------------------------------------
+# FUNCTION: SELECT BANDWIDTH USING AICc
+# ------------------------------------------------------------
+
+select_small_bandwidth <- function(
+    bw_sample_sp,
+    bw_candidates,
+    bw_approach,
+    gwr_kernel,
+    gwr_adaptive
+) {
+
+  bw_results <- data.frame(
+    bandwidth = numeric(0),
+    AICc = numeric(0)
+  )
+
+  for (bw_candidate in bw_candidates) {
+
+    bw_test <- tryCatch({
+
+      if (gwr_adaptive) {
+
+        # Adaptive bandwidth: number of nearest neighbours.
+        gwr_test <- GWmodel::gwr.basic(
+          formula = tmean ~ elev_z,
+          data = bw_sample_sp,
+          bw = bw_candidate,
+          kernel = gwr_kernel,
+          adaptive = TRUE
+        )
+
+      } else {
+
+        # Fixed bandwidth: retain the original distance-based
+        # bandwidth selection approach.
+        gwr_test <- GWmodel::gwr.basic(
+          formula = tmean ~ elev_z,
+          data = bw_sample_sp,
+          bw = bw_candidate,
+          kernel = gwr_kernel,
+          adaptive = FALSE
+        )
+      }
+
+      aicc_value <- gwr_test$GW.diagnostic$AICc
+
+      if (length(aicc_value) != 1 ||
+          !is.finite(aicc_value)) {
+        return(NULL)
+      }
+
+      data.frame(
+        bandwidth = bw_candidate,
+        AICc = as.numeric(aicc_value)
+      )
+
+    }, error = function(e) {
+
+      message(
+        "    Bandwidth ", bw_candidate,
+        " failed: ", conditionMessage(e)
+      )
+
+      NULL
+    })
+
+    if (!is.null(bw_test)) {
+
+      bw_results <- bind_rows(
+        bw_results,
+        bw_test
+      )
+
+      message(
+        "    Tested bandwidth: ", bw_candidate,
+        "; AICc = ", round(bw_test$AICc, 3)
+      )
+    }
+  }
+
+  if (nrow(bw_results) == 0) {
+    return(NULL)
+  }
+
+  # Select bandwidth with the lowest AICc.
+  best_bw <- bw_results |>
+    arrange(AICc, desc(bandwidth)) |>
+    slice(1)
+
+  list(
+    bandwidth = best_bw$bandwidth,
+    AICc = best_bw$AICc,
+    results = bw_results
+  )
+}
+
+
+# ------------------------------------------------------------
+# MONTHLY GWR MODELS
+# ------------------------------------------------------------
+
+for (m in seq_along(month_columns)) {
+
+  month_name <- month_columns[m]
+
+  message(
+    "\nProcessing ", month_name,
+    " (", m, "/", length(month_columns), ")"
+  )
+
+
+  # ----------------------------------------------------------
+  # MONTHLY CLIMATE-GRID TRAINING DATA
+  # ----------------------------------------------------------
+
+  training_sf <- climate_sf |>
+    mutate(tmean = .data[[month_name]]) |>
+    filter(
+      is.finite(tmean),
+      is.finite(elev_z)
+    ) |>
+    select(
+      tmean,
+      elev_z,
+      geometry
+    )
+
+  if (nrow(training_sf) < min_bw_calibration_n) {
+    stop(
+      "Too few valid climate-grid cells for ",
+      month_name
+    )
+  }
+
+  training_sp <- as(
+    training_sf,
+    "Spatial"
+  )
+
+
+  # ----------------------------------------------------------
+  # POOLED FALLBACK BANDWIDTH
+  # ----------------------------------------------------------
+
+  set.seed(123 + m)
+
+  pooled_n <- min(
+    bw_sample_n,
+    nrow(training_sf)
+  )
+
+  pooled_idx <- sample(
+    seq_len(nrow(training_sf)),
+    size = pooled_n
+  )
+
+  pooled_bw_sample_sp <- as(
+    training_sf[pooled_idx, ],
+    "Spatial"
+  )
+
+  message(
+    "  Testing pooled bandwidths: ",
+    max_bw_neighbours, " to ",
+    min_bw_neighbours
+  )
+
+  pooled_bw_selection <- select_small_bandwidth(
+    bw_sample_sp = pooled_bw_sample_sp,
+    bw_candidates = bw_candidates,
+    bw_approach = bw_approach,
+    gwr_kernel = gwr_kernel,
+    gwr_adaptive = gwr_adaptive
+  )
+
+  if (is.null(pooled_bw_selection)) {
+    stop(
+      "All pooled bandwidth candidates failed for ",
+      month_name
+    )
+  }
+
+  pooled_bw <- pooled_bw_selection$bandwidth
+  pooled_aicc <- pooled_bw_selection$AICc
+
+  message(
+    "  Pooled fallback bandwidth: ",
+    pooled_bw,
+    "; AICc = ",
+    round(pooled_aicc, 3)
+  )
+
+
+  # ----------------------------------------------------------
+  # PROCESS EACH BASIN-SIZE CATEGORY
+  # ----------------------------------------------------------
+
+  for (category_name in basin_categories) {
+
+    category_sites <- prediction_sites |>
+      filter(
+        !is.na(basin_size_class),
+        as.character(basin_size_class) == category_name
+      )
+
+    if (nrow(category_sites) == 0) {
+      next
+    }
+
+    message(
+      "\n  Category: ", category_name,
+      "; sites = ", nrow(category_sites)
+    )
+
+    use_category_bw <- (
+      nrow(category_sites) >= min_sites_per_category
+    )
+
+    calibration_idx <- integer(0)
+
+
+    # --------------------------------------------------------
+    # SELECT CATEGORY-SPECIFIC CALIBRATION CELLS
+    # --------------------------------------------------------
+
+    if (use_category_bw) {
+
+      calibration_idx <- get_category_calibration_rows(
+        training_sf = training_sf,
+        category_sites_sf = category_sites,
+        sample_n = bw_sample_n,
+        min_n = min_bw_calibration_n
+      )
+
+      use_category_bw <- (
+        length(calibration_idx) >= min_bw_calibration_n
+      )
+    }
+
+
+    # --------------------------------------------------------
+    # SELECT CATEGORY-SPECIFIC BANDWIDTH
+    # --------------------------------------------------------
+
+    if (use_category_bw) {
+
+      bw_sample_sf <- training_sf[calibration_idx, ]
+
+      bw_sample_sp <- as(
+        bw_sample_sf,
+        "Spatial"
+      )
+
+      message(
+        "    Calibration cells: ",
+        nrow(bw_sample_sf)
+      )
+
+      category_bw_selection <- select_small_bandwidth(
+        bw_sample_sp = bw_sample_sp,
+        bw_candidates = bw_candidates,
+        bw_approach = bw_approach,
+        gwr_kernel = gwr_kernel,
+        gwr_adaptive = gwr_adaptive
+      )
+
+      if (is.null(category_bw_selection)) {
+
+        bw_category <- pooled_bw
+        aicc_category <- pooled_aicc
+
+        calibration_method <- paste(
+          "Pooled fallback:",
+          "category bandwidth selection failed"
+        )
+
+        calibration_n <- pooled_n
+
+      } else {
+
+        bw_category <- category_bw_selection$bandwidth
+        aicc_category <- category_bw_selection$AICc
+
+        calibration_method <- paste(
+          "Category-site-neighbourhood calibration"
+        )
+
+        calibration_n <- nrow(bw_sample_sf)
+      }
+
+    } else {
+
+      bw_category <- pooled_bw
+      aicc_category <- pooled_aicc
+
+      calibration_method <- paste(
+        "Pooled fallback:",
+        "insufficient category sites/cells"
+      )
+
+      calibration_n <- pooled_n
+    }
+
+
+    # --------------------------------------------------------
+    # REPORT SELECTED BANDWIDTH
+    # --------------------------------------------------------
+
+    message(
+      "    Selected bandwidth: ", bw_category,
+      "; AICc = ", round(aicc_category, 3),
+      "; method = ", calibration_method
+    )
+
+
+    # --------------------------------------------------------
+    # SAVE BANDWIDTH RESULTS
+    # --------------------------------------------------------
+
+    bandwidth_table[[length(bandwidth_table) + 1]] <-
+      data.frame(
+        month = month_name,
+        basin_size_class = category_name,
+        bandwidth = as.numeric(bw_category),
+        AICc = as.numeric(aicc_category),
+        adaptive = gwr_adaptive,
+        kernel = gwr_kernel,
+        site_n = nrow(category_sites),
+        calibration_n = calibration_n,
+        calibration_method = calibration_method
+      )
+
+
+    # --------------------------------------------------------
+    # FIT GWR USING THE FULL CLIMATE GRID
+    # --------------------------------------------------------
+
+    category_prediction_sp <- as(
+      category_sites,
+      "Spatial"
+    )
+
+    gwr_fit <- GWmodel::gwr.basic(
+      formula = tmean ~ elev_z,
+      data = training_sp,
+      regression.points = category_prediction_sp,
+      bw = bw_category,
+      kernel = gwr_kernel,
+      adaptive = gwr_adaptive
+    )
+
+
+    # --------------------------------------------------------
+    # EXTRACT LOCAL COEFFICIENTS
+    # --------------------------------------------------------
+
+    local_coef <- as.data.frame(
+      gwr_fit$SDF
+    )
+
+    if (!all(c("Intercept", "elev_z") %in% names(local_coef))) {
+
+      stop(
+        "Expected local coefficient columns ",
+        "'Intercept' and 'elev_z' were not found for ",
+        month_name, " / ", category_name,
+        ". Inspect names(gwr_fit$SDF)."
+      )
+    }
+
+    if (nrow(local_coef) != nrow(category_sites)) {
+
+      stop(
+        "Number of local coefficient rows does not ",
+        "match category sites: ",
+        month_name, " / ", category_name
+      )
+    }
+
+
+    # --------------------------------------------------------
+    # CALCULATE PREDICTED TEMPERATURE
+    # --------------------------------------------------------
+
+    predicted_tmean <- local_coef$Intercept +
+      local_coef$elev_z * category_sites$elev_z
+
+
+    # --------------------------------------------------------
+    # SAVE MONTHLY PREDICTIONS
+    # --------------------------------------------------------
+
+    gwr_monthly_list[[length(gwr_monthly_list) + 1]] <-
+      category_sites |>
+      st_drop_geometry() |>
+      transmute(
+        id_sample,
+        month = m,
+        month_name = month_name,
+        temperature_gwr = as.numeric(predicted_tmean)
+      )
+
+
+    # --------------------------------------------------------
+    # CLEAN UP
+    # --------------------------------------------------------
+
+    rm(
+      gwr_fit,
+      local_coef,
+      category_prediction_sp
+    )
+
+    gc()
+  }
+
+
+  rm(
+    training_sp,
+    training_sf,
+    pooled_bw_sample_sp
+  )
+
+  gc()
+}
+
+
+# ------------------------------------------------------------
+# COMBINE MONTHLY PREDICTIONS AND BANDWIDTH RESULTS
+# ------------------------------------------------------------
+
+gwr_monthly <- bind_rows(
+  gwr_monthly_list
+)
+
+bandwidth_results <- bind_rows(
+  bandwidth_table
+)
+
+
+# ------------------------------------------------------------
+# SAVE SELECTED BANDWIDTHS
+# ------------------------------------------------------------
+
+readr::write_csv(
+  bandwidth_results,
+  file.path(
+    output_dir,
+    "GWR_bandwidth_by_month_and_basin_category.csv"
+  )
+)
+
+
+# ------------------------------------------------------------
+# DISPLAY BANDWIDTH RESULTS
+# ------------------------------------------------------------
+
+print(
+  bandwidth_results
+)
+
+
+
+# ------------------------------------------------------------
+# 9. CALCULATE MTWA AND MTCO FROM MONTHLY GWR ESTIMATES
+# ------------------------------------------------------------
+
+gwr_monthly_wide <- gwr_monthly |>
+  select(id_sample, month_name, temperature_gwr) |>
+  pivot_wider(
+    names_from = month_name,
+    values_from = temperature_gwr
+  )
+
+gwr_temperature <- prediction_sites |>
+  sf::st_drop_geometry() |>
+  select(
+    id_sample,
+    latitude,
+    longitude,
+    elevation,
+    site_type,
+    entity_type,
+    basin_size_raw,
+    basin_size_km2,
+    basin_size_class
+  ) |>
+  left_join(gwr_monthly_wide, by = "id_sample") |>
+  rowwise() |>
+  mutate(
+    MTWA = if (all(is.finite(c_across(all_of(month_columns))))) {
+      max(c_across(all_of(month_columns)))
+    } else {
+      NA_real_
+    },
+    MTCO = if (all(is.finite(c_across(all_of(month_columns))))) {
+      min(c_across(all_of(month_columns)))
+    } else {
+      NA_real_
+    }
+  ) |>
+  ungroup() |>
+  mutate(
+    baseline_start = baseline_start,
+    baseline_end = baseline_end
+  )
+basin_summary <- gwr_temperature |>
+  group_by(basin_size_class, .drop = FALSE) |>
+  summarise(
+    n_samples = n(),
+    n_MTWA = sum(is.finite(MTWA)),
+    n_MTCO = sum(is.finite(MTCO)),
+    mean_MTWA = if (any(is.finite(MTWA))) {
+      mean(MTWA, na.rm = TRUE)
+    } else NA_real_,
+    mean_MTCO = if (any(is.finite(MTCO))) {
+      mean(MTCO, na.rm = TRUE)
+    } else NA_real_,
+    .groups = "drop"
+  ) |>
+  mutate(
+    percentage = round(
+      n_samples / sum(n_samples) * 100, 2
+    )
+  )
+
+print(basin_summary)
+
+
+readr::write_csv(
+  gwr_temperature,
+  file.path(
+    output_dir,
+    "SMPDSv3_GWR_temperature_extraction1.csv"
+  )
+)
